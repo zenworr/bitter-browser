@@ -8,6 +8,7 @@ test('only the popup can grant access; deadlines survive restarts and sleep', as
     connected = false,
     onMessage;
   const stored = { until: -1 };
+  const replies = [];
   const event = { addListener() {} };
   global.chrome = {
     tabs: { onRemoved: event },
@@ -30,6 +31,7 @@ test('only the popup can grant access; deadlines survive restarts and sleep', as
               onMessage = fn;
             },
           },
+          postMessage: (msg) => replies.push(msg),
           onDisconnect: event,
           disconnect() {
             connected = false;
@@ -46,6 +48,10 @@ test('only the popup can grant access; deadlines survive restarts and sleep', as
   assert.equal(connected, false);
   assert.equal((await send('on', 5000)).until, 15000);
   assert.equal(connected, true);
+  await onMessage({ ready: 2 });
+  const request = { action: 'open', url: 'https://example.org/' };
+  await onMessage({ id: 1, deadline: Date.now(), request });
+  assert.deepEqual(replies, [[1, { error: 'Browser timed out. Check the tab before repeating the action.' }]]);
   t.mock.timers.reset();
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 14000 });
   connected = false;
@@ -62,6 +68,28 @@ test('only the popup can grant access; deadlines survive restarts and sleep', as
   await send('on', -1);
   t.mock.timers.tick(86400000);
   assert.equal(connected, true);
+  const pending = Promise.withResolvers();
+  chrome.tabs.create = () => pending.promise;
+  const opening = onMessage({ id: 2, deadline: Date.now() + 12000, request });
   await send('off');
   assert.equal(connected, false);
+  pending.reject(Error('Cancelled'));
+  await opening;
+  assert.equal(replies.length, 1, 'no late reply after revocation');
+
+  // Delayed acknowledgement of an earlier grant must not undo Off.
+  const saved = Promise.withResolvers();
+  chrome.storage.local.set = (obj) => {
+    Object.assign(stored, obj);
+    if (obj.webUntil) return saved.promise;
+  };
+  const delayed = send('on', -1);
+  await send('off');
+  saved.resolve();
+  await delayed;
+  assert.equal(connected, false);
+  assert.equal(stored.webUntil, 0);
+  await send('on', -1);
+  await onMessage({ ready: true });
+  assert.equal(connected, false, 'reject mismatched native hosts');
 });

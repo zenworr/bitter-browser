@@ -1,14 +1,15 @@
 import { run } from './web.js';
-let port;
+let port, timer;
+let revision = 0;
 const badge = (text) => chrome.action.setBadgeText({ text });
 // A native messaging port keeps the worker alive. Recheck the absolute
 // deadline on every request and after startup, even if a timer was suspended.
-let until = 0,
-  timer,
-  status = 'off';
+let until = 0;
+let status = 'off';
 const valid = (t) => t === -1 || (Number.isSafeInteger(t) && t > Date.now());
 const allowed = (p) => p === port && !!p && valid(until);
 function stop(error = false) {
+  revision++;
   clearTimeout(timer);
   const old = port;
   port = null;
@@ -39,24 +40,29 @@ function connect(deadline) {
     if (p !== port) return;
     if (!allowed(p)) return stop();
     if (m.ready) {
+      if (m.ready !== 2) return stop(true);
       status = 'on';
       return badge('ON');
     }
+    const { id, request, deadline } = m;
+    if (!request || !Number.isSafeInteger(deadline)) return stop(true);
+    const check = () => {
+      if (!allowed(p) || Date.now() >= deadline) throw Error('Browser request expired');
+    };
     let reply;
     try {
-      const value = await run(m, () => {
-        if (!allowed(p)) throw Error('Access ended');
-      });
-      reply = m.action === 'screenshot' ? { image: value } : { data: value };
-      if (JSON.stringify(reply).length > (reply.image ? 1900000 : 40000))
-        throw Error('Result too large. Narrow the selection or reduce the viewport.');
+      check();
+      const value = await run(request, check, deadline);
+      check();
+      reply = request.action === 'screenshot' ? { image: value } : { data: value };
+      if (reply.image?.length > 1900000) throw Error('Screenshot too large. Reduce the viewport.');
     } catch (e) {
-      reply = { error: e.message };
+      const timeout = 'Browser timed out. Check the tab before repeating the action.';
+      reply = { error: Date.now() >= deadline ? timeout : String(e.message || e).slice(0, 512) };
     }
-    if (allowed(p)) p.postMessage(reply);
+    if (allowed(p)) p.postMessage([id, reply]);
   });
 }
-// The earlier connection test did not grant access to web tabs.
 const ready = chrome.storage.local.get('webUntil').then(({ webUntil }) => connect(webUntil));
 chrome.runtime.onStartup.addListener(() => ready);
 chrome.runtime.onInstalled.addListener(() => ready);
@@ -70,8 +76,9 @@ chrome.runtime.onMessage.addListener((m, s, respond) => {
         if (ms !== -1 && (!Number.isSafeInteger(ms) || ms < 1000 || ms > 315360000000))
           throw Error('Invalid duration');
         const deadline = ms === -1 ? -1 : Date.now() + ms;
+        const current = ++revision;
         await chrome.storage.local.set({ webUntil: deadline });
-        connect(deadline);
+        if (revision === current) connect(deadline);
       }
       if (port && !valid(until)) await stop();
       respond({ status, until });

@@ -1,84 +1,123 @@
 #!/usr/bin/python3
+import asyncio
 import fcntl
+import itertools
 import json
 import os
-import pathlib
-import select
 import socket
 import struct
 import sys
+import time
+from pathlib import Path
+from weakref import WeakValueDictionary
 
-root = (
-    pathlib.Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
-    / "bitter-browser"
-)
-root.mkdir(mode=0o700, exist_ok=True)
-path = str(root / "control.sock")
-if len(sys.argv) == 2 and sys.argv[1] == "test":
+root = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "bitter-browser"
+path = root / "control.sock"
+if sys.argv[1:] == ["test"]:
     with socket.socket(socket.AF_UNIX) as s:
         s.settimeout(20)
         try:
-            s.connect(path)
-        except (FileNotFoundError, ConnectionRefusedError):
+            s.connect(str(path))
+            s.sendall(b'{"action":"test"}\n')
+            response = json.loads(s.makefile("rb").readline(16384))
+            if response.get("data") != "connected":
+                sys.exit("Reload the Bitter Browser extension and reconnect")
+            print("Connected")
+        except (OSError, ValueError):
             sys.exit("Bitter Browser is off or disconnected")
-        s.sendall(b'{"action":"test"}\n')
-        print(json.dumps(json.loads(s.makefile("rb").readline(16384))))
     sys.exit()
 if not sys.argv[1:2] or not sys.argv[1].startswith("chrome-extension://"):
     sys.exit("Usage: bitter-browser test")
 
+ids = itertools.count(1)
+pending = {}
+tabs = WeakValueDictionary()
+
 
 def send(message):
-    data = json.dumps(message).encode()
-    sys.stdout.buffer.write(struct.pack("=I", len(data)) + data)
-    sys.stdout.buffer.flush()
+    data = json.dumps(message, separators=(",", ":")).encode()
+    output.write(struct.pack("=I", len(data)) + data)
+
+
+async def request(reader, writer):
+    if len(pending) >= 32:
+        writer.write(b'{"error":"Browser busy; at most 32 concurrent requests"}\n')
+        writer.close()
+        return
+    token = next(ids)
+    loop = asyncio.get_running_loop()
+    pending[token] = loop.create_future()
+    deadline = time.time() + 12
+    try:
+        line = await asyncio.wait_for(reader.readline(), 2)
+        if not line.endswith(b"\n") or len(line) > 65536:
+            return
+        args = json.loads(line)
+        if not isinstance(args, dict) or not isinstance(args.get("action"), str):
+            return
+        fields = ("action", "tab", "url", "text", "selector", "limit", "offset")
+        args = {k: v for k, v in args.items() if k in fields}
+        if any(type(v) not in (str, int) for v in args.values()):
+            return
+        # Serialize input and debugger attachments only within a single tab.
+        tab = args.get("tab")
+        lock = tabs.setdefault(tab, asyncio.Lock()) if tab else asyncio.Lock()
+        async with lock:
+            remaining = deadline - time.time()
+            if reader.at_eof() or remaining <= 0:
+                return
+            send({"id": token, "request": args, "deadline": int(deadline * 1000)})
+            # Allow three seconds for cleanup. If the worker hangs, disconnect
+            # rather than unlock a tab with an outstanding input command.
+            watchdog = loop.call_later(remaining + 3, source.close)
+            try:
+                writer.write(await pending[token])
+            finally:
+                watchdog.cancel()
+        await asyncio.wait_for(writer.drain(), 3)
+    except (ValueError, RecursionError, OSError, asyncio.TimeoutError):
+        writer.transport.abort()
+    finally:
+        pending.pop(token, None)
+        writer.close()
+
+
+async def main():
+    global source, output
+    loop = asyncio.get_running_loop()
+    output, _ = await loop.connect_write_pipe(asyncio.Protocol, sys.stdout)
+    stream = asyncio.StreamReader()
+    source, _ = await loop.connect_read_pipe(
+        lambda: asyncio.StreamReaderProtocol(stream), sys.stdin
+    )
+    server = await asyncio.start_unix_server(request, path)
+    try:
+        send({"ready": 2})
+        while True:
+            (size,) = struct.unpack("=I", await stream.readexactly(4))
+            if size > 2000000:
+                break
+            # Native replies are [numeric ID, JSON object]. Forward the object
+            # directly, without decoding and re-encoding a whole screenshot.
+            frame = await stream.readexactly(size)
+            token, _, body = frame[1:-1].partition(b",")
+            if not (token.isdigit() and body.lstrip().startswith(b"{")):
+                break
+            future = pending.get(int(token))
+            if future and not future.done():
+                future.set_result(body.lstrip() + b"\n")
+    finally:
+        server.close()
 
 
 os.umask(0o077)
+root.mkdir(mode=0o700, exist_ok=True)
 lock = (root / "lock").open("w")
 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-server = socket.socket(socket.AF_UNIX)
-pathlib.Path(path).unlink(missing_ok=True)
-server.bind(path)
-server.listen(16)
-send({"ready": True})
+path.unlink(missing_ok=True)
 try:
-    while sys.stdin not in select.select([server, sys.stdin], [], [])[0]:
-        with server.accept()[0] as c:
-            c.settimeout(2)
-            try:
-                cmd = c.makefile("rb").readline(65537)
-            except OSError:
-                continue
-            if len(cmd) > 65536 or not cmd.endswith(b"\n"):
-                continue
-            try:
-                request = json.loads(cmd)
-            except (ValueError, RecursionError):
-                continue
-            if not isinstance(request, dict) or not isinstance(
-                request.get("action"), str
-            ):
-                continue
-            fields = ("action", "tab", "url", "text", "selector", "limit")
-            args = {k: v for k, v in request.items() if k in fields}
-            if any(type(v) not in (str, int) for v in args.values()):
-                continue
-            # Drop a queued request if its caller disconnected before dispatch.
-            if select.select([c], [], [], 0)[0]:
-                continue
-            send(args)
-            if not select.select([sys.stdin], [], [], 17)[0]:
-                break
-            header = sys.stdin.buffer.read(4)
-            if len(header) != 4:
-                break
-            size = struct.unpack("=I", header)[0]
-            if size > 2000000:
-                break
-            try:
-                c.sendall(sys.stdin.buffer.read(size) + b"\n")
-            except OSError:
-                pass
+    asyncio.run(main())
+except asyncio.IncompleteReadError:
+    pass
 finally:
-    pathlib.Path(path).unlink(missing_ok=True)
+    path.unlink(missing_ok=True)
