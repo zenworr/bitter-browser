@@ -11,7 +11,7 @@ Use Python 3.9+ and a Chromium-based browser with native messaging and [`chrome.
 ```sh
 git clone https://github.com/zenworr/bitter-browser.git
 cd bitter-browser
-python3 register.py ~/.config/chromium
+./bitter-browser register ~/.config/chromium
 ```
 
 Substitute your browser’s existing user data directory, not the `Default` subdirectory. Registration won’t overwrite an existing manifest.
@@ -28,38 +28,43 @@ Requires Pi 1.10 or later.
 pi install git:github.com/zenworr/bitter-browser@main
 ```
 
-Run `/reload` in an existing session. With Code Mode active, `await api('browser')` shows the interface. `tools.browser()` returns structured results that scripts can process before sending anything to the model. `Page.captureScreenshot` returns an image block for `image()`.
+Run `/reload` in existing sessions. With Code Mode active, `await api('browser')` describes `tools.browser()`. Without it, Pi exposes `browser` as a direct tool. Pi connects on the first browser command and shares one connection for the run. Set `BITTER_BROWSER_SOCKET` to use a different socket.
 
-Without Code Mode, Pi exposes `browser` as a direct tool. JSON results above Pi’s output limit go to a private temporary file until the run ends.
+`method: "schema"` works offline, even with access off. It returns paths to the [CDP definitions](https://github.com/ChromeDevTools/devtools-protocol) (`browser` and `javascript`), [Chrome extension types](https://github.com/GoogleChrome/chrome-types) (`extensions`) and the Unix socket (`socket`). The references are snapshots, not a list of what your browser permits.
 
-Pi connects only when called. Set `BITTER_BROWSER_SOCKET` to use a different socket.
+### Results
 
-## Interface
+Code Mode receives native results for processing in JavaScript. `Page.captureScreenshot` returns an image block for `image()`.
 
-The Pi tool and socket accept the same request object. `method` names a CDP command. `params` is its parameter object. Identify the target by `tabId` or `targetId`, with an optional `sessionId` for a child session. The browser determines which targets and commands are available.
+- `file: true` returns `{path}` instead, pointing to the original JSON result, including for screenshots. Large direct JSON replies automatically use this form.
+- `debugger.events` subscribes to a target and returns its identifier and a `path` to a live JSONL file. Subscribed targets share one file per run. It starts empty; there’s no replay.
 
-Bitter Browser also exposes these methods:
+Event files can grow while domains are enabled. `debugger.onDisconnect` marks an interrupted connection. Subscriptions don’t resume automatically. Pi removes temporary files when the run settles. Pi waits up to 30 seconds for a reply by default. Set `timeoutMs` to change this or use `0` to wait indefinitely. Timing out doesn’t cancel the command or detach other clients.
 
-| Method | Result |
+## Commands
+
+`method` names a [CDP command](https://chromedevtools.github.io/devtools-protocol/). Use `tabId` or `targetId`, optional `sessionId` for a child session and an object for `params`. The first command attaches the debugger. Clients share the attachment, including enabled domains and object handles. Commands can run concurrently, even on the same tab.
+
+Chromium determines which [domains and targets](https://developer.chrome.com/docs/extensions/reference/api/debugger#restricted_domains) are available. Bitter Browser also accepts:
+
+| Method | Effect |
 | --- | --- |
-| `debugger.getTargets` | Chromium’s target list. Each `id` is a `targetId`. Pages also have a `tabId`. |
-| `debugger.events` | Events for the attachment, including child sessions. Returns `{events, next, dropped}`. Pass `next` as `params.after` to continue. |
-| `debugger.detach` | Release the attachment and discard its events. |
+| `debugger.getTargets` | List targets. Each `id` is a `targetId`. Tabs also have a `tabId`. |
+| `debugger.events` | Subscribe this connection to events from a target and its child sessions. Attaches if necessary. |
+| `debugger.detach` | Release the attachment for all clients and end its subscriptions. |
 | `tabs.*` | Call a [Chrome tabs method](https://developer.chrome.com/docs/extensions/reference/api/tabs) with a positional array in `params`. |
 
-The first CDP command attaches the debugger. Clients share the attachment, including enabled domains, object handles and events. Commands can run concurrently, even on the same tab. `timeoutMs` defaults to 30,000. A timed-out debugger command detaches that target, which can interrupt other commands on it.
+## Unix socket
 
-Event reads require an existing attachment and don’t consume events. The buffer holds the latest 1,024 events or about 4 million JSON characters per attachment, whichever fills first. `dropped` counts events lost since the requested cursor. Detaching invalidates the cursor.
+Connect to `$XDG_RUNTIME_DIR/bitter-browser/control.sock`. Send and receive one JSON object per line. Include a unique JavaScript-safe integer `id` with each request. Responses arrive as `{id, result}` or `{id, error: {message}}`, possibly out of order. JavaScript exceptions reported in a successful CDP result remain part of that result.
 
-### Unix socket
+Events have `method`, `params` and a target identifier instead of a request ID. Detachment sends `debugger.onDetach`. Closing a connection ends its subscriptions. Bitter Browser releases the debugger when the last connection using that target closes. Disconnecting doesn’t undo commands, and the bridge never replays them.
 
-Send one newline-terminated JSON request per connection to `$XDG_RUNTIME_DIR/bitter-browser/control.sock`. Keep the connection open for the reply. The response contains the native result in `data` or a message in `error`. CDP exceptions, including exceptions thrown by page JavaScript, remain part of the native result when the command itself succeeds.
-
-The bridge accepts native messages up to 1 MiB toward the browser and 64 MiB back, including request and response metadata.
+This is a CDP-style message stream, not a WebSocket debugging server. The bridge accepts native messages up to 1 MiB toward the browser and 64 MiB back, including metadata. A stalled reader can be disconnected.
 
 ## Updating and removing
 
-Pull the checkout, reload the unpacked extension and update the Pi package together. Upgrading from the old web controls to debugging starts with access off.
+Update the checkout and Pi package together, then reload the unpacked extension and Pi. Version 0.8 replaces the single-request socket and event cursors with the stream above. Grants from the web-only versions before 0.7 don’t authorize debugging.
 
 To uninstall, remove both extensions and delete `NativeMessagingHosts/org.bitter_browser.host.json` under the browser data root.
 

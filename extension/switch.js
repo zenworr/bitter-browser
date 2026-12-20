@@ -1,4 +1,4 @@
-import { run, detachAll } from './debugger.js';
+import { run, disconnect } from './debugger.js';
 let port, timer;
 let revision = 0;
 const badge = (text) => chrome.action.setBadgeText({ text });
@@ -14,7 +14,7 @@ function stop(error = false) {
   const old = port;
   port = null;
   until = 0;
-  detachAll();
+  disconnect();
   old?.disconnect();
   status = error ? 'error' : 'off';
   badge(error ? 'ERR' : 'OFF');
@@ -37,33 +37,36 @@ function connect(deadline) {
     void chrome.runtime.lastError;
     if (port === p) stop(true);
   });
+  const clients = new Map();
   p.onMessage.addListener(async (m) => {
     if (p !== port) return;
     if (!allowed(p)) return stop();
-    if (m.ready) {
-      if (m.ready !== 3) return stop(true);
+    if (m.ready === 4) {
       status = 'on';
       return badge('ON');
     }
-    const { id, request, deadline } = m;
-    if (status !== 'on' || !request || !Number.isSafeInteger(deadline)) return stop(true);
-    const check = () => {
-      if (!allowed(p) || Date.now() >= deadline) throw Error('Browser request expired');
-    };
-    let reply;
-    try {
-      check();
-      const value = request.method === 'ping' ? 'connected' : await run(request, check, deadline);
-      check();
-      reply = { data: value ?? null };
-    } catch (e) {
-      reply = { error: Date.now() >= deadline ? 'Browser request timed out' : String(e.message || e) };
+    if (status !== 'on' || !Array.isArray(m)) return stop(true);
+    const [channel, request] = m;
+    let client = clients.get(channel);
+    if (!request) {
+      if (client) disconnect(client);
+      clients.delete(channel);
+      return;
     }
-    if (!allowed(p)) return;
+    if (!client) {
+      const active = () => allowed(p) && clients.has(channel);
+      const post = (packet) => {
+        if (active()) p.postMessage([channel, packet]);
+      };
+      client = { active, post };
+      clients.set(channel, client);
+    }
+    const { id } = request;
     try {
-      p.postMessage([id, reply]);
+      const result = await run(request, client);
+      client.post({ id, result: result ?? null });
     } catch (e) {
-      if (allowed(p)) p.postMessage([id, { error: e.message }]);
+      client.post({ id, error: { message: String(e.message || e) } });
     }
   });
 }

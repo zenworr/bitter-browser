@@ -7,8 +7,27 @@ import os
 import socket
 import struct
 import sys
-import time
 from pathlib import Path
+
+if len(sys.argv) == 3 and sys.argv[1] == "register":
+    import hashlib
+
+    host = Path(__file__).resolve()
+    folder = Path(sys.argv[2]).expanduser().resolve() / "NativeMessagingHosts"
+    folder.mkdir(exist_ok=True)
+    # Chromium derives the ID of an unsigned unpacked extension from its path.
+    digest = hashlib.sha256(bytes(host.parent / "extension")).hexdigest()[:32]
+    extension_id = digest.translate(str.maketrans("0123456789abcdef", "abcdefghijklmnop"))
+    name = "org.bitter_browser.host"
+    manifest = {
+        "name": name, "description": "Bitter Browser", "type": "stdio", "path": str(host),
+        "allowed_origins": [f"chrome-extension://{extension_id}/"],
+    }
+    target = folder / f"{name}.json"
+    with target.open("x") as out:
+        json.dump(manifest, out, indent=2)
+    print(f"Registered {target} for {extension_id}")
+    sys.exit()
 
 root = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "bitter-browser"
 path = root / "control.sock"
@@ -17,91 +36,84 @@ if sys.argv[1:] == ["test"]:
         s.settimeout(20)
         try:
             s.connect(str(path))
-            s.sendall(b'{"method":"ping"}\n')
+            s.sendall(b'{"id":1,"method":"ping"}\n')
             response = json.loads(s.makefile("rb").readline(16384))
-            if response.get("data") != "connected":
+            if response.get("result") != "connected":
                 sys.exit("Reload the Bitter Browser extension and reconnect")
             print("Connected")
         except (OSError, ValueError):
             sys.exit("Bitter Browser is off or disconnected")
     sys.exit()
 if not sys.argv[1:2] or not sys.argv[1].startswith("chrome-extension://"):
-    sys.exit("Usage: bitter-browser test")
+    sys.exit("Usage: bitter-browser register USER_DATA_DIR | test")
 
 ids = itertools.count(1)
-pending = {}
+clients = {}
+FRAME = 64 * 1024 * 1024
 
 
 def send(message):
     data = json.dumps(message, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
     if len(data) > 1024 * 1024:
-        raise ValueError("Native message exceeds 1 MiB")
+        raise OverflowError("Native message exceeds 1 MiB")
     output.write(struct.pack("=I", len(data)) + data)
 
 
-async def request(reader, writer):
-    token = next(ids)
+async def client(reader, writer):
+    channel = next(ids)
+    clients[channel] = writer
     try:
-        line = await asyncio.wait_for(reader.readline(), 3)
-        if not line.endswith(b"\n"):
-            return
-        args = json.loads(line)
-        if not isinstance(args, dict) or not isinstance(args.get("method"), str):
-            raise TypeError("Expected a method string")
-        timeout = args.pop("timeoutMs", 30000)
-        if type(timeout) is not int or not 1 <= timeout <= 2147483647:
-            raise ValueError("Invalid timeoutMs")
-        if reader.at_eof():
-            return
-        reply = pending[token] = asyncio.get_running_loop().create_future()
-        send({"id": token, "request": args, "deadline": int(time.time() * 1000) + timeout})
-        # A caller can leave before the browser replies. Don't retain its socket
-        # or queue commands behind a debuggee that might need a resume command.
-        closed = asyncio.create_task(reader.read(1))
-        try:
-            done, _ = await asyncio.wait(
-                [closed, reply], timeout=timeout / 1000 + 3, return_when=asyncio.FIRST_COMPLETED
-            )
-            if reply in done:
-                writer.write(reply.result())
-                await asyncio.wait_for(writer.drain(), 5)
-        finally:
-            if not closed.cancel() and not closed.cancelled():
-                closed.exception()
-    except (TypeError, ValueError, RecursionError) as e:
+        async for line in reader:
+            if not line.endswith(b"\n"):
+                break
+            msg = json.loads(line)
+            rid = msg.get("id") if isinstance(msg, dict) else None
+            if type(rid) is not int or abs(rid) >= 2**53 or not isinstance(msg.get("method"), str):
+                raise ValueError("Expected a safe integer id and a method string")
+            try:
+                send([channel, msg])
+                await output.drain()
+            except OverflowError as e:
+                error = {"id": rid, "error": {"message": str(e)}}
+                writer.write(json.dumps(error).encode() + b"\n")
+                await writer.drain()
+    except (ValueError, RecursionError) as e:
         writer.write(json.dumps({"error": str(e)}).encode() + b"\n")
-    except (OSError, asyncio.TimeoutError):
-        writer.transport.abort()
+    except OSError:
+        pass
     finally:
-        pending.pop(token, None)
+        clients.pop(channel, None)
         writer.close()
+        send([channel])
 
 
 async def main():
     global output
     loop = asyncio.get_running_loop()
-    output, _ = await loop.connect_write_pipe(asyncio.Protocol, sys.stdout)
+    transport, protocol = await loop.connect_write_pipe(asyncio.streams.FlowControlMixin, sys.stdout.buffer)
+    output = asyncio.StreamWriter(transport, protocol, None, loop)
     stream = asyncio.StreamReader()
-    await loop.connect_read_pipe(
-        lambda: asyncio.StreamReaderProtocol(stream), sys.stdin
-    )
-    server = await asyncio.start_unix_server(request, path, limit=1024 * 1024)
+    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(stream), sys.stdin.buffer)
+    server = await asyncio.start_unix_server(client, path, limit=1024 * 1024)
     try:
-        send({"ready": 3})
+        send({"ready": 4})
         while True:
             (size,) = struct.unpack("=I", await stream.readexactly(4))
-            if size > 64 * 1024 * 1024:
+            if size > FRAME:
                 break
-            # Native replies are [numeric ID, JSON object]. Forward the object
-            # directly, without decoding and re-encoding a whole screenshot.
+            # Route [channel,packet] without parsing or copying the payload.
             frame = await stream.readexactly(size)
-            comma = frame.find(b",")
-            if comma < 2 or not frame[1:comma].isdigit():
-                break
-            future = pending.get(int(frame[1:comma]))
-            if future and not future.done():
-                future.set_result(frame[comma + 1:-1] + b"\n")
+            comma = frame.index(b",")
+            writer = clients.get(int(frame[1:comma]))
+            if writer:
+                # A stalled reader must not hold up the browser or other clients.
+                if writer.transport.get_write_buffer_size() > FRAME:
+                    writer.transport.abort()
+                else:
+                    writer.write(memoryview(frame)[comma + 1:-1])
+                    writer.write(b"\n")
     finally:
+        # Don't wait for client EOF when the browser has already gone away.
         server.close()
 
 
