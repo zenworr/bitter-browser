@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { resolve } from 'node:path';
@@ -26,8 +26,13 @@ for (const [mode, flags] of [
         if (!body.includes('\n')) return;
         const args = JSON.parse(body);
         requests.push(args);
-        const data = args.offset ? { text: 'end', length: 10 } : { text: 'PRIVATE', length: 10, next: 7 };
-        socket.end(JSON.stringify(args.action === 'screenshot' ? { image: '/9j/2Q==' } : { data }) + '\n');
+        const data = {
+          'Runtime.evaluate': { result: { type: 'string', value: 'PRIVATE' } },
+          'Page.captureScreenshot': { data: '/9j/2Q==' },
+          'Accessibility.getFullAXTree': { nodes: Array(5000).fill({ role: 'cell', name: 'intermediate' }) },
+          'tabs.create': { id: 42 },
+        }[args.method];
+        socket.end(JSON.stringify({ data }) + '\n');
       });
     });
     t.after(() => {
@@ -56,6 +61,7 @@ for (const [mode, flags] of [
       timeout: 20000,
       env: {
         HOME: cwd,
+        TMPDIR: cwd,
         PI_CODING_AGENT_DIR: `${cwd}/agent`,
         PI_OFFLINE: '1',
         SCENARIO: mode,
@@ -75,13 +81,19 @@ for (const [mode, flags] of [
     assert.equal(/\bbrowser\b/.test(sections.codemode), mode === 'nested');
     const results = messages.filter((m) => m.role === 'toolResult');
     assert(!results.some((r) => r.isError), JSON.stringify(results));
-    assert.equal(requests.length, { direct: 2, nested: 3, excluded: 0 }[mode]);
+    assert.equal(requests.length, { direct: 3, nested: 4, excluded: 0 }[mode]);
     if (mode === 'excluded') return;
     assert.equal(JSON.stringify(messages).includes('PRIVATE'), mode === 'direct');
     assert(results.flatMap((r) => r.content).some((b) => b.type === 'image' && b.data === '/9j/2Q=='));
+    assert.equal(requests[0].params.returnByValue, true);
+    assert(!JSON.stringify(messages).includes('intermediate'));
     if (mode === 'nested') {
-      assert.equal(requests[1].offset, 7);
-      assert.match(results[0].content.at(-1).text, /true,\s*10/);
+      assert.deepEqual(requests[2].params, [{ active: false }]);
+      assert.match(results[0].content.at(-1).text, /true,7,5000,42/);
+    } else {
+      const file = JSON.parse(readFileSync(`${cwd}/file.json`));
+      assert.equal(file.count, 5000);
+      assert(!existsSync(file.path));
     }
   });
 }

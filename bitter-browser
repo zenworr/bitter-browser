@@ -9,7 +9,6 @@ import struct
 import sys
 import time
 from pathlib import Path
-from weakref import WeakValueDictionary
 
 root = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "bitter-browser"
 path = root / "control.sock"
@@ -18,7 +17,7 @@ if sys.argv[1:] == ["test"]:
         s.settimeout(20)
         try:
             s.connect(str(path))
-            s.sendall(b'{"action":"test"}\n')
+            s.sendall(b'{"method":"ping"}\n')
             response = json.loads(s.makefile("rb").readline(16384))
             if response.get("data") != "connected":
                 sys.exit("Reload the Bitter Browser extension and reconnect")
@@ -31,51 +30,47 @@ if not sys.argv[1:2] or not sys.argv[1].startswith("chrome-extension://"):
 
 ids = itertools.count(1)
 pending = {}
-tabs = WeakValueDictionary()
 
 
 def send(message):
-    data = json.dumps(message, separators=(",", ":")).encode()
+    data = json.dumps(message, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+    if len(data) > 1024 * 1024:
+        raise ValueError("Native message exceeds 1 MiB")
     output.write(struct.pack("=I", len(data)) + data)
 
 
 async def request(reader, writer):
-    if len(pending) >= 32:
-        writer.write(b'{"error":"Browser busy; at most 32 concurrent requests"}\n')
-        writer.close()
-        return
     token = next(ids)
-    loop = asyncio.get_running_loop()
-    pending[token] = loop.create_future()
-    deadline = time.time() + 12
     try:
-        line = await asyncio.wait_for(reader.readline(), 2)
-        if not line.endswith(b"\n") or len(line) > 65536:
+        line = await asyncio.wait_for(reader.readline(), 3)
+        if not line.endswith(b"\n"):
             return
         args = json.loads(line)
-        if not isinstance(args, dict) or not isinstance(args.get("action"), str):
+        if not isinstance(args, dict) or not isinstance(args.get("method"), str):
+            raise TypeError("Expected a method string")
+        timeout = args.pop("timeoutMs", 30000)
+        if type(timeout) is not int or not 1 <= timeout <= 2147483647:
+            raise ValueError("Invalid timeoutMs")
+        if reader.at_eof():
             return
-        fields = ("action", "tab", "url", "text", "selector", "limit", "offset")
-        args = {k: v for k, v in args.items() if k in fields}
-        if any(type(v) not in (str, int) for v in args.values()):
-            return
-        # Serialize input and debugger attachments only within a single tab.
-        tab = args.get("tab")
-        lock = tabs.setdefault(tab, asyncio.Lock()) if tab else asyncio.Lock()
-        async with lock:
-            remaining = deadline - time.time()
-            if reader.at_eof() or remaining <= 0:
-                return
-            send({"id": token, "request": args, "deadline": int(deadline * 1000)})
-            # Allow three seconds for cleanup. If the worker hangs, disconnect
-            # rather than unlock a tab with an outstanding input command.
-            watchdog = loop.call_later(remaining + 3, source.close)
-            try:
-                writer.write(await pending[token])
-            finally:
-                watchdog.cancel()
-        await asyncio.wait_for(writer.drain(), 3)
-    except (ValueError, RecursionError, OSError, asyncio.TimeoutError):
+        reply = pending[token] = asyncio.get_running_loop().create_future()
+        send({"id": token, "request": args, "deadline": int(time.time() * 1000) + timeout})
+        # A caller can leave before the browser replies. Don't retain its socket
+        # or queue commands behind a debuggee that might need a resume command.
+        closed = asyncio.create_task(reader.read(1))
+        try:
+            done, _ = await asyncio.wait(
+                [closed, reply], timeout=timeout / 1000 + 3, return_when=asyncio.FIRST_COMPLETED
+            )
+            if reply in done:
+                writer.write(reply.result())
+                await asyncio.wait_for(writer.drain(), 5)
+        finally:
+            if not closed.cancel() and not closed.cancelled():
+                closed.exception()
+    except (TypeError, ValueError, RecursionError) as e:
+        writer.write(json.dumps({"error": str(e)}).encode() + b"\n")
+    except (OSError, asyncio.TimeoutError):
         writer.transport.abort()
     finally:
         pending.pop(token, None)
@@ -83,29 +78,29 @@ async def request(reader, writer):
 
 
 async def main():
-    global source, output
+    global output
     loop = asyncio.get_running_loop()
     output, _ = await loop.connect_write_pipe(asyncio.Protocol, sys.stdout)
     stream = asyncio.StreamReader()
-    source, _ = await loop.connect_read_pipe(
+    await loop.connect_read_pipe(
         lambda: asyncio.StreamReaderProtocol(stream), sys.stdin
     )
-    server = await asyncio.start_unix_server(request, path)
+    server = await asyncio.start_unix_server(request, path, limit=1024 * 1024)
     try:
-        send({"ready": 2})
+        send({"ready": 3})
         while True:
             (size,) = struct.unpack("=I", await stream.readexactly(4))
-            if size > 2000000:
+            if size > 64 * 1024 * 1024:
                 break
             # Native replies are [numeric ID, JSON object]. Forward the object
             # directly, without decoding and re-encoding a whole screenshot.
             frame = await stream.readexactly(size)
-            token, _, body = frame[1:-1].partition(b",")
-            if not (token.isdigit() and body.lstrip().startswith(b"{")):
+            comma = frame.find(b",")
+            if comma < 2 or not frame[1:comma].isdigit():
                 break
-            future = pending.get(int(token))
+            future = pending.get(int(frame[1:comma]))
             if future and not future.done():
-                future.set_result(body.lstrip() + b"\n")
+                future.set_result(frame[comma + 1:-1] + b"\n")
     finally:
         server.close()
 

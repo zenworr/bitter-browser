@@ -49,6 +49,6 @@ access.onchange = () => {
   update('on', minutes === -1 ? -1 : Math.round(minutes * 60000));
 };
 chrome.storage.onChanged.addListener((changes) => {
-  if (changes.webUntil?.newValue === 0) update();
+  if (changes.debugUntil?.newValue === 0) update();
 });
 update();

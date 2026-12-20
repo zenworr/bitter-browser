@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "incognito": "not_allowed",
   "name": "Bitter Browser",
-  "version": "0.6.0",
-  "description": "Control how long local programs can access the browser.",
+  "version": "0.7.0",
+  "description": "Control how long local programs can debug your browser.",
   "permissions": ["debugger", "storage", "nativeMessaging"],
   "action": {
     "default_title": "Bitter Browser access",

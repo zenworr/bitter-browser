@@ -25,7 +25,7 @@ class Host(unittest.TestCase):
             bufsize=0,
         )
         self.addCleanup(self.shutdown)
-        self.assertEqual(self.message(), {"ready": 2})
+        self.assertEqual(self.message(), {"ready": 3})
 
     def shutdown(self):
         self.host.stdin.close()
@@ -45,7 +45,7 @@ class Host(unittest.TestCase):
         return json.loads(data)
 
     def reply(self, request, result):
-        payload = json.dumps([request["id"], result]).encode()
+        payload = json.dumps([request["id"], result], ensure_ascii=False).encode()
         chunk = memoryview(struct.pack("=I", len(payload)) + payload)
         while chunk:
             chunk = chunk[self.host.stdin.write(chunk):]
@@ -58,72 +58,109 @@ class Host(unittest.TestCase):
         client.sendall(payload + b"\n")
         return client
 
-    def test_round_trip(self):
+    def call(self, **args):
+        client = self.connect(json.dumps(args, ensure_ascii=False).encode())
+        return client, self.message()
+
+    def result(self, client):
+        with client.makefile("rb") as stream:
+            return json.loads(stream.readline())
+
+    def test_same_tab_can_resume_before_evaluation_returns(self):
+        first, a = self.call(method="Runtime.evaluate", tabId=1, params={"expression": "42"})
+        second, b = self.call(method="Debugger.resume", tabId=1)
+        self.assertNotEqual(a["id"], b["id"])
+        self.assertEqual(b["request"], {"method": "Debugger.resume", "tabId": 1})
+        self.reply(b, {"data": {}})
+        self.assertEqual(self.result(second), {"data": {}})
+        self.reply(b, {"error": "duplicate"})
+        self.reply(a, {"error": "Evaluation failed"})
+        self.assertEqual(self.result(first), {"error": "Evaluation failed"})
+
+    def test_transport_fields_are_separate(self):
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o700)
-        for bad in (b"{", b"null", b'{"ready":true}', b'{"action":"read","tab":{}}'):
-            self.assertEqual(self.connect(bad).recv(1), b"")
-        client = self.connect(b'{"action":"read","tab":10,"ready":true,"id":0,"offset":40}')
-        request = self.message()
-        self.assertEqual(request["request"], {"action": "read", "tab": 10, "offset": 40})
-        self.assertNotEqual(request["id"], 0)
-        self.assertGreater(request["deadline"], time.time() * 1000)
-        result = {"data": "x" * 32768 + ",[]"}
-        self.reply(request, result)
-        with client.makefile("rb") as reply:
-            self.assertEqual(json.loads(reply.readline()), result)
+        args = {
+            "method": "tabs.update",
+            "params": [7, {"active": True}],
+            "ready": True,
+            "id": 0,
+            "deadline": 1,
+            "request": {"method": "ping"},
+        }
+        start = int(time.time() * 1000)
+        client, frame = self.call(**args, timeoutMs=7500)
+        self.assertEqual(set(frame), {"id", "request", "deadline"})
+        self.assertEqual(frame["request"], args)
+        self.assertGreater(frame["id"], 0)
+        self.assertGreaterEqual(frame["deadline"], start + 7500)
+        self.assertLessEqual(frame["deadline"], int(time.time() * 1000) + 7500)
+        self.reply(frame, {"data": {"id": 7}})
+        self.assertEqual(self.result(client), {"data": {"id": 7}})
 
-    def test_tabs_are_independent_but_same_tab_is_ordered(self):
-        first = self.connect(b'{"action":"read","tab":1}')
-        a = self.message()
-        second = self.connect(b'{"action":"click","tab":1}')
-        other = self.connect(b'{"action":"read","tab":2}')
-        b = self.message()
-        self.assertEqual(b["request"]["tab"], 2)
-        self.reply(b, {"data": "other"})
-        self.assertEqual(json.loads(other.recv(1024)), {"data": "other"})
-        self.reply(a, {"data": "first"})
-        self.assertEqual(json.loads(first.recv(1024)), {"data": "first"})
-        c = self.message()
-        self.assertEqual(c["request"]["action"], "click")
-        self.reply(c, {"data": "second"})
-        self.assertEqual(json.loads(second.recv(1024)), {"data": "second"})
+    def test_large_nested_unicode_values(self):
+        text = '雪🌐,[]"\n' * 40000
+        args = {
+            "method": "Runtime.callFunctionOn",
+            "targetId": "target",
+            "sessionId": "child",
+            "params": {
+                "functionDeclaration": "function (x) { return x; }",
+                "arguments": [{"value": {"items": [None, False, text]}}],
+                "returnByValue": True,
+            },
+        }
+        client, frame = self.call(**args)
+        self.assertEqual(frame["request"], args)
+        result = {"data": {"result": {"value": [text, text, text]}}}
+        self.reply(frame, result)
+        self.assertEqual(self.result(client), result)
 
-    def test_disconnected_waiter_is_not_dispatched(self):
-        self.connect(b'{"action":"read","tab":1}')
-        a = self.message()
-        self.connect(b'{"action":"click","tab":1}').close()
-        self.connect(b'{"action":"list"}')
-        self.assertEqual(self.message()["request"]["action"], "list")
-        self.reply(a, {"data": "ok"})
-        self.assertFalse(select.select([self.host.stdout], [], [], 0.08)[0])
+    def test_invalid_requests_never_reach_native_pipe(self):
+        for bad in (b"{", b"null", b'{"ready":true}', b'{"method":7}'):
+            self.assertTrue(self.result(self.connect(bad))["error"])
+        for timeout in (True, 0, -1, 1.5, "30", None, 2147483648):
+            payload = json.dumps({"method": "ping", "timeoutMs": timeout}).encode()
+            self.assertIn("timeoutMs", self.result(self.connect(payload))["error"])
+        large = b'{"method":"ping","params":"' + b"x" * (1024 * 1024 - 40) + b'"}'
+        self.assertIn("1 MiB", self.result(self.connect(large))["error"])
+        client, frame = self.call(method="debugger.getTargets")
+        self.assertEqual(frame["request"], {"method": "debugger.getTargets"})
+        self.reply(frame, {"data": []})
+        self.assertEqual(self.result(client), {"data": []})
 
-    def test_queued_requests_count_toward_capacity(self):
-        clients = [self.connect(b'{"action":"read","tab":1}') for _ in range(32)]
-        first = self.message()
-        busy = self.connect(b'{"action":"list"}')
-        self.assertIn("busy", json.loads(busy.recv(1024))["error"])
-        self.reply(first, {"data": "done"})
-        self.assertEqual(json.loads(clients[0].recv(1024))["data"], "done")
-        self.assertEqual(self.message()["request"]["tab"], 1)
+    def test_large_batch_does_not_block_control_commands(self):
+        flights = [self.call(method="Runtime.evaluate", tabId=1) for _ in range(64)]
+        for client, _ in flights[:32]:
+            client.close()
+        client, frame = self.call(method="Debugger.resume", tabId=1)
+        self.reply(frame, {"data": {}})
+        self.assertEqual(self.result(client), {"data": {}})
+        for _, frame in reversed(flights):
+            self.reply(frame, {"data": frame["id"]})
+        for client, frame in flights[32:]:
+            self.assertEqual(self.result(client), {"data": frame["id"]})
+
+    def test_timeout_and_late_reply_are_local_to_one_request(self):
+        expired, old = self.call(method="Runtime.evaluate", tabId=1, timeoutMs=10)
+        client, frame = self.call(method="Debugger.resume", tabId=1)
+        expired.settimeout(5)
+        self.assertEqual(expired.recv(1), b"")
+        self.reply(old, {"data": "late"})
+        self.reply(frame, {"data": {}})
+        self.assertEqual(self.result(client), {"data": {}})
 
     def test_blocked_reader_does_not_hold_the_tab(self):
-        stalled = self.connect(b'{"action":"screenshot","tab":1}')
-        self.reply(self.message(), {"image": "a" * 1800000})
-        other = self.connect(b'{"action":"read","tab":1}')
-        self.reply(self.message(), {"data": "ok"})
-        self.assertEqual(json.loads(other.recv(1024))["data"], "ok")
-        stalled.settimeout(6)
-        # The host must abort blocked writes even if the client doesn't close.
-        time.sleep(3.2)
-        with stalled.makefile("rb") as stream:
-            self.assertLess(len(stream.read()), 1800000)
+        stalled, frame = self.call(method="Page.captureScreenshot", tabId=1)
+        self.reply(frame, {"data": {"data": "a" * 1800000}})
+        other, frame = self.call(method="Page.getFrameTree", tabId=1)
+        self.reply(frame, {"data": {}})
+        self.assertEqual(self.result(other), {"data": {}})
+        stalled.close()
 
-    def test_hung_worker_disconnects_before_another_mutation(self):
-        self.connect(b'{"action":"click","tab":1}')
-        self.message()
-        self.connect(b'{"action":"click","tab":1}')
-        self.host.wait(18)
-        self.assertEqual(self.host.stdout.read(), b"")
+    def test_native_eof_closes_pending_client(self):
+        client, _ = self.call(method="tabs.query", params=[{}])
+        self.host.stdin.close()
+        self.assertEqual(client.recv(1), b"")
 
 
 if __name__ == "__main__":

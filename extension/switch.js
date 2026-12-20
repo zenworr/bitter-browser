@@ -1,4 +1,4 @@
-import { run } from './web.js';
+import { run, detachAll } from './debugger.js';
 let port, timer;
 let revision = 0;
 const badge = (text) => chrome.action.setBadgeText({ text });
@@ -14,10 +14,11 @@ function stop(error = false) {
   const old = port;
   port = null;
   until = 0;
+  detachAll();
   old?.disconnect();
   status = error ? 'error' : 'off';
   badge(error ? 'ERR' : 'OFF');
-  return chrome.storage.local.set({ webUntil: 0 });
+  return chrome.storage.local.set({ debugUntil: 0 });
 }
 function schedule() {
   clearTimeout(timer);
@@ -40,34 +41,41 @@ function connect(deadline) {
     if (p !== port) return;
     if (!allowed(p)) return stop();
     if (m.ready) {
-      if (m.ready !== 2) return stop(true);
+      if (m.ready !== 3) return stop(true);
       status = 'on';
       return badge('ON');
     }
     const { id, request, deadline } = m;
-    if (!request || !Number.isSafeInteger(deadline)) return stop(true);
+    if (status !== 'on' || !request || !Number.isSafeInteger(deadline)) return stop(true);
     const check = () => {
       if (!allowed(p) || Date.now() >= deadline) throw Error('Browser request expired');
     };
     let reply;
     try {
       check();
-      const value = await run(request, check, deadline);
+      const value = request.method === 'ping' ? 'connected' : await run(request, check, deadline);
       check();
-      reply = request.action === 'screenshot' ? { image: value } : { data: value };
-      if (reply.image?.length > 1900000) throw Error('Screenshot too large. Reduce the viewport.');
+      reply = { data: value ?? null };
     } catch (e) {
-      const timeout = 'Browser timed out. Check the tab before repeating the action.';
-      reply = { error: Date.now() >= deadline ? timeout : String(e.message || e).slice(0, 512) };
+      reply = { error: Date.now() >= deadline ? 'Browser request timed out' : String(e.message || e) };
     }
-    if (allowed(p)) p.postMessage([id, reply]);
+    if (!allowed(p)) return;
+    try {
+      p.postMessage([id, reply]);
+    } catch (e) {
+      if (allowed(p)) p.postMessage([id, { error: e.message }]);
+    }
   });
 }
-const ready = chrome.storage.local.get('webUntil').then(({ webUntil }) => connect(webUntil));
+// A previous web-only grant never authorizes debugging.
+const ready = chrome.storage.local.get(['webUntil', 'debugUntil']).then(async ({ webUntil, debugUntil }) => {
+  if (webUntil !== undefined) await chrome.storage.local.remove('webUntil');
+  return connect(debugUntil);
+});
 chrome.runtime.onStartup.addListener(() => ready);
 chrome.runtime.onInstalled.addListener(() => ready);
 chrome.runtime.onMessage.addListener((m, s, respond) => {
-  if (s.url !== chrome.runtime.getURL('popup.html')) return;
+  if (s.tab || s.id !== chrome.runtime.id || s.url !== chrome.runtime.getURL('popup.html')) return;
   ready
     .then(async () => {
       if (m.action === 'off') await stop();
@@ -77,7 +85,7 @@ chrome.runtime.onMessage.addListener((m, s, respond) => {
           throw Error('Invalid duration');
         const deadline = ms === -1 ? -1 : Date.now() + ms;
         const current = ++revision;
-        await chrome.storage.local.set({ webUntil: deadline });
+        await chrome.storage.local.set({ debugUntil: deadline });
         if (revision === current) connect(deadline);
       }
       if (port && !valid(until)) await stop();

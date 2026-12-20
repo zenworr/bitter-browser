@@ -1,10 +1,12 @@
 # Bitter Browser
 
-Bitter Browser lets Pi and other local programs use your signed-in tabs. A toolbar switch controls how long access lasts. It works with Chromium-based browsers on Linux and doesn’t open a network port.
+Bitter Browser connects local programs to the browser you already use. A toolbar switch turns debugging on for a set time or until you switch it off. The extension speaks the [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/) over a private Unix socket. It includes a client for [Pi](https://pi.dev).
+
+**While on, any program running as your user can debug your signed-in browser.** This includes running JavaScript in pages, reading private data and acting on your behalf. Forwarding the socket extends that trust to the other machine. There’s no network listener or per-tab approval.
 
 ## Install on Linux
 
-Use Python 3.9+ and a Chromium-based browser with native messaging and `chrome.debugger`. Keep the checkout in a stable location. Chromium derives the unpacked extension’s ID from the directory path.
+Use Python 3.9+ and a Chromium-based browser with native messaging and [`chrome.debugger`](https://developer.chrome.com/docs/extensions/reference/api/debugger). Keep the checkout in a stable location. Chromium derives the unpacked extension’s ID from its directory path.
 
 ```sh
 git clone https://github.com/zenworr/bitter-browser.git
@@ -14,7 +16,9 @@ python3 register.py ~/.config/chromium
 
 Substitute your browser’s existing user data directory, not the `Default` subdirectory. Registration won’t overwrite an existing manifest.
 
-Open `chrome://extensions`, enable Developer mode, select **Load unpacked** and choose `extension/`. Review the permissions and pin **Bitter Browser**. Choose a duration and switch it on. `./bitter-browser test` checks the connection without reading any tabs.
+Open `chrome://extensions`, enable Developer mode, select **Load unpacked** and choose `extension/`. Pin **Bitter Browser**, choose a duration and switch it on. `./bitter-browser test` checks the connection without reading any tabs.
+
+Closing the popup or restarting the browser doesn’t reset the deadline. Switching off disconnects clients and detaches the debuggers. It can’t undo commands already sent or stop page code that’s already running.
 
 ## Pi
 
@@ -24,33 +28,39 @@ Requires Pi 1.10 or later.
 pi install git:github.com/zenworr/bitter-browser@main
 ```
 
-Run `/reload` in an existing session. With Code Mode active, Pi lists `browser` by name. `await api('browser')` shows its signature. `tools.browser()` returns structured data, so a script can work with a whole page without sending it all to the model. `image()` displays a screenshot. Without Code Mode, Pi exposes `browser` as a direct tool.
+Run `/reload` in an existing session. With Code Mode active, `await api('browser')` shows the interface. `tools.browser()` returns structured results that scripts can process before sending anything to the model. `Page.captureScreenshot` returns an image block for `image()`.
 
-Pi connects only when the tool runs. Requests on different tabs can run in parallel. Requests on the same tab run in order.
+Without Code Mode, Pi exposes `browser` as a direct tool. JSON results above Pi’s output limit go to a private temporary file until the run ends.
 
-| Action | Input | Result |
-| --- | --- | --- |
-| `list` | Optional `limit` | Tab IDs, titles and URLs without queries or fragments |
-| `open` | `url` | New `tab` and `ready` (load completed within five seconds) |
-| `read` | `tab` | Page text, up to 12,000 characters at a time |
-| `read` | `tab`, CSS `selector`, optional `limit` | Match count and items |
-| `click` | `tab`, unique `selector` | Click at the center of the element |
-| `type` | `tab`, unique `selector`, `text` | Insert at the caret without submitting |
-| `screenshot` | `tab` | JPEG of the viewport |
-| `close` | `tab` | Close a tab opened by this extension worker |
+Pi connects only when called. Set `BITTER_BROWSER_SOCKET` to use a different socket.
 
-Page text comes back as `{text, length, next}`. Tab lists and CSS matches return `{count, items, next}` with up to 20 items by default, or up to 200 with `limit`. Pass `next` as `offset` for another page. It’s omitted at the end. Each CSS match includes up to 1,000 characters of text and marks shortened text with `truncated: true`.
+## Interface
 
-Selectors operate in the main document, not iframes or shadow roots. Pages can change between calls, even after loading finishes. Check the result of a timed-out action before retrying it.
+The Pi tool and socket accept the same request object. `method` names a CDP command. `params` is its parameter object. Identify the target by `tabId` or `targetId`, with an optional `sessionId` for a child session. The browser determines which targets and commands are available.
 
-## Access
+Bitter Browser also exposes these methods:
 
-While enabled, **any process running as your user** can read and interact with signed-in web tabs without further prompts. A forwarded socket extends that trust to the other machine. Treat web content as untrusted and review what you send to a model. Private tabs and browser settings pages are excluded. The protocol does not accept arbitrary scripts or debugger commands.
+| Method | Result |
+| --- | --- |
+| `debugger.getTargets` | Chromium’s target list. Each `id` is a `targetId`. Pages also have a `tabId`. |
+| `debugger.events` | Events for the attachment, including child sessions. Returns `{events, next, dropped}`. Pass `next` as `params.after` to continue. |
+| `debugger.detach` | Release the attachment and discard its events. |
+| `tabs.*` | Call a [Chrome tabs method](https://developer.chrome.com/docs/extensions/reference/api/tabs) with a positional array in `params`. |
 
-The native host accepts one newline-terminated JSON request per connection at `$XDG_RUNTIME_DIR/bitter-browser/control.sock`. To use another socket from Pi, set `BITTER_BROWSER_SOCKET`. Requests use the same `action` and input fields as the Pi tool. Responses contain `data`, a base64 JPEG in `image`, or `error`.
+The first CDP command attaches the debugger. Clients share the attachment, including enabled domains, object handles and events. Commands can run concurrently, even on the same tab. `timeoutMs` defaults to 30,000. A timed-out debugger command detaches that target, which can interrupt other commands on it.
 
-The default duration is 15 minutes. Closing the popup or restarting the browser doesn’t reset the deadline. Switch off to disconnect. This doesn’t undo actions already sent to a page.
+Event reads require an existing attachment and don’t consume events. The buffer holds the latest 1,024 events or about 4 million JSON characters per attachment, whichever fills first. `dropped` counts events lost since the requested cursor. Detaching invalidates the cursor.
 
-To update, pull the checkout, reload the browser extension, then update the Pi package. To uninstall, remove both extensions and delete `NativeMessagingHosts/org.bitter_browser.host.json` under the browser data root.
+### Unix socket
+
+Send one newline-terminated JSON request per connection to `$XDG_RUNTIME_DIR/bitter-browser/control.sock`. Keep the connection open for the reply. The response contains the native result in `data` or a message in `error`. CDP exceptions, including exceptions thrown by page JavaScript, remain part of the native result when the command itself succeeds.
+
+The bridge accepts native messages up to 1 MiB toward the browser and 64 MiB back, including request and response metadata.
+
+## Updating and removing
+
+Pull the checkout, reload the unpacked extension and update the Pi package together. Upgrading from the old web controls to debugging starts with access off.
+
+To uninstall, remove both extensions and delete `NativeMessagingHosts/org.bitter_browser.host.json` under the browser data root.
 
 [MIT license](LICENSE)
