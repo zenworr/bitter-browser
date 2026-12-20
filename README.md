@@ -1,12 +1,10 @@
 # Bitter Browser
 
-Give local programs time-limited access to a browser from a toolbar switch. No TCP listener, cloud service or background daemon. The browser starts a Python native messaging host when you turn access on.
+Control Chromium-based browsers from Pi or another local program. The toolbar switch sets how long access lasts. New tabs open in the background. There’s no browser debugging port, companion server or connection from an idle Pi session.
 
-This Linux prototype only supports a connection check in a temporary blank tab.
+## Install on Linux
 
-## Install
-
-You need Python 3 and a Chromium-based browser with native messaging and the `chrome.debugger` extension API. Keep the checkout in a stable location: Chromium uses the unpacked extension’s directory to determine its ID.
+Use Python 3.9+ and a Chromium-based browser with native messaging and `chrome.debugger`. Keep the checkout in a stable location. Chromium derives the unpacked extension’s ID from the directory path.
 
 ```sh
 git clone https://github.com/zenworr/bitter-browser.git
@@ -14,20 +12,39 @@ cd bitter-browser
 python3 register.py ~/.config/chromium
 ```
 
-For other Chromium-based browsers, substitute their user data directory. The directory must already exist. Registration refuses to overwrite an existing manifest.
+Substitute your browser’s existing user data directory, not the `Default` subdirectory. Registration won’t overwrite an existing manifest.
 
-Open `chrome://extensions`, enable Developer mode, choose **Load unpacked** and select `extension/`. Review the permissions. You don’t need to enable the browser’s remote debugging port.
+Open `chrome://extensions`, enable Developer mode, select **Load unpacked** and choose `extension/`. Review the permissions and pin **Bitter Browser**. Choose a duration and switch it on. `./bitter-browser test` checks the connection without reading any tabs.
 
-## Use
+## Pi
 
-Open **Bitter Browser** in the toolbar. Choose 5 minutes, 15 minutes (default), 1 hour, 4 hours, 16 hours, custom hours or indefinitely. Turn on the switch. Closing the popup doesn’t end access. Restarting the browser doesn’t reset the deadline.
+```sh
+pi install git:github.com/zenworr/bitter-browser@main
+```
 
-Run `./bitter-browser test` to check the connection. The tab closes automatically.
+Reload Pi. The `browser` tool works directly and in Code Mode. It connects only when called. Set `BITTER_BROWSER_SOCKET` if your socket is elsewhere.
 
-## Access boundary
+| Action | Input | Result |
+| --- | --- | --- |
+| `list` | — | Tab IDs, titles and URLs without queries or fragments |
+| `open` | `url` | New `tab` and `ready` (load completed within five seconds) |
+| `read` | `tab` | Up to 12,000 characters of page text |
+| `read` | `tab`, CSS `selector`, optional `limit` | Match count and items (default 20, maximum 200) |
+| `click` | `tab`, unique `selector` | Click at the center of the element |
+| `type` | `tab`, unique `selector`, `text` | Insert at the caret without submitting |
+| `screenshot` | `tab` | JPEG of the viewport |
+| `close` | `tab` | Close a tab opened by this extension worker |
 
-The debugger permission is powerful. Review the code before installing. While enabled, **any process running as your Linux user** can request the connection check. The private Unix socket at `$XDG_RUNTIME_DIR/bitter-browser/control.sock` accepts one command per connection, followed by a newline, and returns one line of JSON. It does not expose a general debugging endpoint.
+Selectors operate in the main document. Pages can keep changing after load. Check the result of a timed-out action before retrying it.
 
-Switch off to disconnect immediately. To uninstall, remove the extension and delete `NativeMessagingHosts/org.bitter_browser.host.json` under the browser data root before deleting the checkout.
+## Access
+
+While enabled, **any process running as your user** can read and interact with signed-in web tabs without further prompts. A forwarded socket extends that trust to the other machine. Treat web content as untrusted and review what you send to a model. Private tabs and browser settings pages are excluded. The protocol does not accept arbitrary scripts or debugger commands.
+
+The native host accepts one newline-terminated JSON request per connection at `$XDG_RUNTIME_DIR/bitter-browser/control.sock`. Use the same `action` and input fields as the Pi tool. Responses contain `data`, a base64 JPEG in `image`, or `error`.
+
+The default duration is 15 minutes. Closing the popup or restarting the browser doesn’t reset the deadline. Switch off to disconnect. This doesn’t undo actions already sent to a page.
+
+To update, pull the checkout, reload the browser extension, then update the Pi package. To uninstall, remove both extensions and delete `NativeMessagingHosts/org.bitter_browser.host.json` under the browser data root.
 
 [MIT license](LICENSE)

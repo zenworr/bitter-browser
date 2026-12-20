@@ -4,7 +4,6 @@ import json
 import os
 import pathlib
 import select
-import selectors
 import socket
 import struct
 import sys
@@ -22,7 +21,7 @@ if len(sys.argv) == 2 and sys.argv[1] == "test":
             s.connect(path)
         except (FileNotFoundError, ConnectionRefusedError):
             sys.exit("Bitter Browser is off or disconnected")
-        s.sendall(sys.argv[1].encode() + b"\n")
+        s.sendall(b'{"action":"test"}\n')
         print(json.dumps(json.loads(s.makefile("rb").readline(16384))))
     sys.exit()
 if not sys.argv[1:2] or not sys.argv[1].startswith("chrome-extension://"):
@@ -41,31 +40,41 @@ fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 server = socket.socket(socket.AF_UNIX)
 pathlib.Path(path).unlink(missing_ok=True)
 server.bind(path)
-server.listen(2)
-sel = selectors.DefaultSelector()
-sel.register(server, 1)
-sel.register(sys.stdin, 1)
+server.listen(16)
 send({"ready": True})
 try:
-    while True:
-        if any(k.fileobj is sys.stdin for k, _ in sel.select()):
-            break
+    while sys.stdin not in select.select([server, sys.stdin], [], [])[0]:
         with server.accept()[0] as c:
             c.settimeout(2)
             try:
-                cmd = c.makefile("rb").readline(16).strip()
+                cmd = c.makefile("rb").readline(65537)
             except OSError:
                 continue
-            if cmd != b"test":
+            if len(cmd) > 65536 or not cmd.endswith(b"\n"):
                 continue
-            send({"command": cmd.decode()})
+            try:
+                request = json.loads(cmd)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(request, dict) or not isinstance(
+                request.get("action"), str
+            ):
+                continue
+            fields = ("action", "tab", "url", "text", "selector", "limit")
+            args = {k: v for k, v in request.items() if k in fields}
+            if any(type(v) not in (str, int) for v in args.values()):
+                continue
+            # Drop a queued request if its caller disconnected before dispatch.
+            if select.select([c], [], [], 0)[0]:
+                continue
+            send(args)
             if not select.select([sys.stdin], [], [], 17)[0]:
                 break
             header = sys.stdin.buffer.read(4)
             if len(header) != 4:
                 break
             size = struct.unpack("=I", header)[0]
-            if size > 16384:
+            if size > 2000000:
                 break
             try:
                 c.sendall(sys.stdin.buffer.read(size) + b"\n")
