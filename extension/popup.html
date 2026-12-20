@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><title>Bitter Browser</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font: 14px/1.45 system-ui;
+      --accent: light-dark(#00674f, #6de1be);
+    }
+    body {
+      width: 292px;
+      margin: 18px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 17px;
+      font-weight: 650;
+    }
+    p {
+      margin: 10px 0 16px;
+      opacity: 0.8;
+    }
+    label {
+      display: block;
+      font-weight: 550;
+    }
+    select,
+    input[type="number"] {
+      font: inherit;
+      width: 100%;
+      padding: 8px;
+      border: 1px solid #8889;
+      border-radius: 8px;
+      margin: 6px 0 10px;
+      box-sizing: border-box;
+    }
+    #access {
+      appearance: none;
+      width: 42px;
+      height: 24px;
+      border-radius: 20px;
+      background: #888b;
+      cursor: pointer;
+      margin: 0;
+      padding: 3px;
+    }
+    #access:checked {
+      background: #008568;
+    }
+    #access:before {
+      display: block;
+      content: "";
+      border-radius: 50%;
+      width: 18px;
+      height: 18px;
+      background: white;
+    }
+    #access:checked:before {
+      transform: translateX(18px);
+    }
+    #state {
+      color: var(--accent);
+      font-variant-numeric: tabular-nums;
+      font-weight: 600;
+    }
+    [hidden] {
+      display: none;
+    }
+  </style>
+  <header>
+    <label for="access">Bitter Browser</label
+    ><input id="access" type="checkbox" role="switch" disabled />
+  </header>
+  <p>
+    Local programs can check the connection in a temporary tab.
+    It closes automatically.
+  </p>
+  <section id="options">
+    <label for="duration">Allow access for</label>
+    <select id="duration">
+      <option value="5">5 minutes</option>
+      <option value="15" selected>15 minutes</option>
+      <option value="60">1 hour</option>
+      <option value="240">4 hours</option>
+      <option value="960">16 hours</option>
+      <option value="-1">Indefinitely</option>
+      <option value="custom">Custom hours</option>
+    </select>
+    <label id="custom" hidden
+      >Hours<input
+        id="hours"
+        type="number"
+        min="0.001"
+        max="87600"
+        step="any"
+        required
+        placeholder="e.g. 1.5"
+    /></label>
+  </section>
+  <div id="state">Checking access…</div>
+  <script src="popup.js"></script>
+</html>

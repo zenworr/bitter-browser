@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Bitter Browser",
+  "version": "0.4.0",
+  "description": "Control how long local programs can access the browser.",
+  "permissions": ["debugger", "storage", "nativeMessaging"],
+  "action": {
+    "default_title": "Bitter Browser access",
+    "default_popup": "popup.html"
+  },
+  "background": { "service_worker": "switch.js" }
+}

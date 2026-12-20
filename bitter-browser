@@ -1,0 +1,75 @@
+#!/usr/bin/python3
+import fcntl
+import json
+import os
+import pathlib
+import select
+import selectors
+import socket
+import struct
+import sys
+
+root = (
+    pathlib.Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    / "bitter-browser"
+)
+root.mkdir(mode=0o700, exist_ok=True)
+path = str(root / "control.sock")
+if len(sys.argv) == 2 and sys.argv[1] == "test":
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(20)
+        try:
+            s.connect(path)
+        except (FileNotFoundError, ConnectionRefusedError):
+            sys.exit("Bitter Browser is off or disconnected")
+        s.sendall(sys.argv[1].encode() + b"\n")
+        print(json.dumps(json.loads(s.makefile("rb").readline(16384))))
+    sys.exit()
+if not sys.argv[1:2] or not sys.argv[1].startswith("chrome-extension://"):
+    sys.exit("Usage: bitter-browser test")
+
+
+def send(message):
+    data = json.dumps(message).encode()
+    sys.stdout.buffer.write(struct.pack("=I", len(data)) + data)
+    sys.stdout.buffer.flush()
+
+
+os.umask(0o077)
+lock = (root / "lock").open("w")
+fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+server = socket.socket(socket.AF_UNIX)
+pathlib.Path(path).unlink(missing_ok=True)
+server.bind(path)
+server.listen(2)
+sel = selectors.DefaultSelector()
+sel.register(server, 1)
+sel.register(sys.stdin, 1)
+send({"ready": True})
+try:
+    while True:
+        if any(k.fileobj is sys.stdin for k, _ in sel.select()):
+            break
+        with server.accept()[0] as c:
+            c.settimeout(2)
+            try:
+                cmd = c.makefile("rb").readline(16).strip()
+            except OSError:
+                continue
+            if cmd != b"test":
+                continue
+            send({"command": cmd.decode()})
+            if not select.select([sys.stdin], [], [], 17)[0]:
+                break
+            header = sys.stdin.buffer.read(4)
+            if len(header) != 4:
+                break
+            size = struct.unpack("=I", header)[0]
+            if size > 16384:
+                break
+            try:
+                c.sendall(sys.stdin.buffer.read(size) + b"\n")
+            except OSError:
+                pass
+finally:
+    pathlib.Path(path).unlink(missing_ok=True)
